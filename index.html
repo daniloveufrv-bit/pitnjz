@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
+    />
+    <title>Binky Suite: Pit Stop</title>
+    <!-- Подключаем пиксельный шрифт -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="console-wrapper">
+      <img
+        id="gamepad-layout"
+        src="https://res.cloudinary.com/dnxk3qkqz/image/upload/v1783975961/%D0%91%D0%B5%D0%B7_%D0%BD%D0%B0%D0%B7%D0%B2%D0%B0%D0%BD%D0%B8%D1%8F448_20260713203429_rekgiq.png"
+        alt="Gamepad"
+      />
+
+      <div id="interactive-container" class="interactive-overlay">
+        <!-- Добавили id="screen-box", чтобы JS не вылетал с ошибкой -->
+        <div id="screen-box" class="screen-container">
+          <canvas id="gameCanvas" width="800" height="800"></canvas>
+        </div>
+
+        <div class="btn-trigger btn-sun" data-btn="sun"></div>
+
+        <div class="btn-trigger dpad-left" data-btn="left"></div>
+        <div class="btn-trigger dpad-right" data-btn="right"></div>
+        <div class="btn-trigger dpad-up" data-btn="up"></div>
+        <div class="btn-trigger dpad-down" data-btn="down"></div>
+
+        <div class="btn-trigger btn-a" data-btn="A"></div>
+        <div class="btn-trigger btn-b" data-btn="B"></div>
+
+        <div class="btn-trigger btn-binky" data-btn="Binky"></div>
+      </div>
+    </div>
+
+    <script src="script.js"></script>
+  </body>
+</html>
