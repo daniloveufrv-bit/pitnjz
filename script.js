@@ -799,9 +799,14 @@ function initRace() {
         worldY: pos.worldY - playerPos.worldY,
         baseLaneX: pos.laneX,
         currentLaneX: pos.laneX, // сразу валидное значение, иначе на старте они невидимы (NaN)
+        targetLaneX: pos.laneX,
+        laneHoldUntil: 0,
+        nextDecisionAt: 0,
         speed: 0,
+        targetSpeed: 0,
         speedVariance: 0.94 + Math.random() * 0.14, // держатся близко к игроку, не отстают сильно
-        wobbleSeed: Math.random() * 1000,
+        personality: 0.8 + Math.random() * 0.35,
+        bumpShift: 0,
       };
     });
 }
@@ -934,137 +939,192 @@ function renderStartLights(timestamp) {
   }
 }
 
-// --- СОПЕРНИКИ (наши же 4 болида других цветов, едем примерно вровень) ---
-// Плавная "резинка" по скорости (без резких скачков между состояниями) +
-// мягкий уход от соседей через плавное сближение к цели (lerp), а не
-// мгновенный "толчок" каждый кадр — от этого раньше была дёрганость.
-function updateOpponents(
-  dt,
-  maxSpeed,
-  accel,
-  playerWorldY,
-  playerLaneX,
-  roadW
-) {
-  raceOpponents.forEach((o) => {
-    const gap = o.worldY - playerWorldY; // + = впереди игрока, - = позади
-    const gapFactor = Math.max(-1, Math.min(1, gap / 320)); // -1..1, без резких порогов
-    const target = maxSpeed * (o.speedVariance - gapFactor * 0.28);
+// --- ФИЗИКА ГОНКИ, ИИ И КОНТАКТЫ ---
+// Ядро ниже намеренно собрано в небольшие функции: скорость, трафик, ИИ и
+// столкновения больше не дерутся друг с другом через разрозненные условия в
+// renderRace. Это даёт ровный arcade-feel без симуляторной тяжеловесности.
+const RACE_TUNING = {
+  baseMaxSpeed: 1.22,
+  boostMultiplier: 1.42,
+  acceleration: 0.0042,
+  braking: 0.003,
+  coastDrag: 0.0018,
+  steering: 0.46,
+  carHalfWidth: 40,
+  carHalfHeight: 35,
+  laneSafeGap: 92,
+  opponentThinkMin: 900,
+  opponentThinkMax: 1700,
+  opponentLaneEase: 0.032,
+  opponentBumpCooldown: 320,
+  trafficLookAhead: 2900,
+  trafficSpacingMin: 1350,
+  trafficSpacingRange: 1250,
+};
 
-    if (o.speed < target) o.speed = Math.min(target, o.speed + accel * dt);
-    else o.speed = Math.max(target, o.speed - accel * dt);
-    o.worldY += o.speed * dt;
+const BOOST_CLEARANCE = 650; // вокруг буста в обе стороны не должно быть препятствий
+const TRAFFIC_LANES = [-0.32, 0, 0.32];
 
-    const wobble = Math.sin((o.worldY + o.wobbleSeed) * 0.0006) * (roadW * 0.1);
-    const desired =
-      o.baseLaneX + wobble + laneAvoidance(o, playerWorldY, playerLaneX, roadW);
-    o.currentLaneX += (desired - o.currentLaneX) * 0.05; // плавно, а не рывком
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function lerp(current, target, amount) {
+  return current + (target - current) * amount;
+}
+
+function laneXFromIndex(index, roadW) {
+  return TRAFFIC_LANES[index] * roadW;
+}
+
+function nearestLaneIndex(laneX, roadW) {
+  let best = 0;
+  let bestDistance = Infinity;
+  TRAFFIC_LANES.forEach((_, index) => {
+    const distance = Math.abs(laneX - laneXFromIndex(index, roadW));
+    if (distance < bestDistance) {
+      best = index;
+      bestDistance = distance;
+    }
+  });
+  return best;
+}
+
+function laneIsBlocked(laneIndex, worldY, self, playerWorldY, playerLaneX, roadW) {
+  const laneX = laneXFromIndex(laneIndex, roadW);
+  const blockedByPlayer =
+    Math.abs(worldY - playerWorldY) < 170 &&
+    Math.abs(laneX - playerLaneX) < RACE_TUNING.laneSafeGap;
+  if (blockedByPlayer) return true;
+
+  return raceOpponents.some((other) => {
+    if (other === self) return false;
+    return (
+      Math.abs(other.worldY - worldY) < 170 &&
+      Math.abs(other.currentLaneX - laneX) < RACE_TUNING.laneSafeGap
+    );
+  }) || raceObstacles.some((obstacle) => {
+    if (obstacle.removed) return false;
+    return (
+      obstacle.worldY > worldY - 40 &&
+      obstacle.worldY < worldY + 230 &&
+      Math.abs(obstacle.laneX - laneX) < RACE_TUNING.laneSafeGap
+    );
   });
 }
 
-// Мягкий уход от игрока / других соперников / гражданского трафика — просто
-// желаемая поправка к полосе, а не жёсткий пуш с клампом каждый кадр.
-function laneAvoidance(o, playerWorldY, playerLaneX, roadW) {
-  const THRESHOLD = 150;
-  const GAP = 92;
-  let push = 0;
-
-  const dyPlayer = o.worldY - playerWorldY;
-  if (Math.abs(dyPlayer) < THRESHOLD) {
-    const dx = o.currentLaneX - playerLaneX;
-    if (Math.abs(dx) < GAP)
-      push += Math.sign(dx || 1) * (GAP - Math.abs(dx)) * 0.7;
+function chooseOpponentLane(opponent, playerWorldY, playerLaneX, roadW) {
+  const currentLane = nearestLaneIndex(opponent.targetLaneX, roadW);
+  if (!laneIsBlocked(currentLane, opponent.worldY, opponent, playerWorldY, playerLaneX, roadW)) {
+    return currentLane;
   }
 
-  raceOpponents.forEach((other) => {
-    if (other === o) return;
-    const dy = o.worldY - other.worldY;
-    if (Math.abs(dy) < THRESHOLD) {
-      const dx = o.currentLaneX - other.currentLaneX;
-      if (Math.abs(dx) < GAP)
-        push += Math.sign(dx || 1) * (GAP - Math.abs(dx)) * 0.5;
-    }
-  });
+  const candidates = [currentLane - 1, currentLane + 1, currentLane - 2, currentLane + 2]
+    .filter((lane) => lane >= 0 && lane < TRAFFIC_LANES.length)
+    .filter((lane) => !laneIsBlocked(lane, opponent.worldY, opponent, playerWorldY, playerLaneX, roadW));
 
-  // Гражданский трафик (чёрно-белые) — тоже объезжаем, не проезжаем сквозь.
-  raceObstacles.forEach((ob) => {
-    if (ob.removed) return;
-    const dy = o.worldY - ob.worldY;
-    if (Math.abs(dy) < THRESHOLD) {
-      const dx = o.currentLaneX - ob.laneX;
-      if (Math.abs(dx) < GAP)
-        push += Math.sign(dx || 1) * (GAP - Math.abs(dx)) * 0.6;
-    }
-  });
-
-  const carHalfWidth = 42;
-  const half = roadW / 2 - carHalfWidth;
-  const nextLaneX = o.currentLaneX + push;
-  return Math.max(-half, Math.min(half, nextLaneX)) - o.currentLaneX;
+  if (candidates.length === 0) return currentLane;
+  return candidates.sort((a, b) => Math.abs(a - currentLane) - Math.abs(b - currentLane))[0];
 }
 
-// --- ПРЕПЯТСТВИЯ (чёрные/белые машины) и БУСТ-ВИНИЛЫ вдоль трассы ---
-// Спавним заранее и чистим то, что уже далеко позади — список всегда небольшой.
-const BOOST_CLEARANCE = 650; // вокруг буста в обе стороны не должно быть препятствий
+function updateRaceSpeed(dt, timestamp, driving) {
+  if (!driving) return;
+  const boosted = timestamp < raceBoostUntil;
+  const maxSpeed = RACE_TUNING.baseMaxSpeed * (boosted ? RACE_TUNING.boostMultiplier : 1);
+  const targetSpeed = keys.Binky ? maxSpeed : 0;
+  const rate = keys.Binky ? RACE_TUNING.acceleration : RACE_TUNING.braking;
+  raceSpeed = lerp(raceSpeed, targetSpeed, 1 - Math.exp(-rate * dt));
+  if (!keys.Binky) raceSpeed = Math.max(0, raceSpeed - RACE_TUNING.coastDrag * dt);
+  raceScrollY += raceSpeed * dt;
+}
 
-function pickClearLaneX(worldY, existing, minGap) {
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const candidate = (Math.random() - 0.5) * (LANE.road * 0.55);
+function updatePlayerSteering(dt, roadW) {
+  const steerInput = (keys.right || keys.B ? 1 : 0) - (keys.left || keys.A ? 1 : 0);
+  raceCarOffsetX += steerInput * RACE_TUNING.steering * dt;
+  const halfRoad = roadW / 2 - RACE_TUNING.carHalfWidth;
+  raceCarOffsetX = clamp(raceCarOffsetX, -halfRoad, halfRoad);
+}
+
+function updateOpponents(dt, timestamp, playerWorldY, playerLaneX, roadW) {
+  raceOpponents.forEach((opponent) => {
+    const gap = opponent.worldY - playerWorldY;
+    const catchup = clamp(-gap / 650, -0.2, 0.25);
+    opponent.targetSpeed = RACE_TUNING.baseMaxSpeed * (opponent.speedVariance + catchup);
+    opponent.speed = lerp(opponent.speed, opponent.targetSpeed, 1 - Math.exp(-0.0028 * dt));
+    opponent.worldY += opponent.speed * dt;
+
+    if (timestamp >= opponent.nextDecisionAt) {
+      const laneIndex = chooseOpponentLane(opponent, playerWorldY, playerLaneX, roadW);
+      opponent.targetLaneX = laneXFromIndex(laneIndex, roadW);
+      opponent.nextDecisionAt = timestamp + RACE_TUNING.opponentThinkMin + Math.random() * RACE_TUNING.opponentThinkMax;
+      opponent.laneHoldUntil = timestamp + 700 + Math.random() * 900;
+    }
+
+    opponent.bumpShift *= 0.92;
+    const desiredLaneX = clamp(
+      opponent.targetLaneX + opponent.bumpShift,
+      -roadW / 2 + RACE_TUNING.carHalfWidth,
+      roadW / 2 - RACE_TUNING.carHalfWidth
+    );
+    opponent.currentLaneX = lerp(opponent.currentLaneX, desiredLaneX, RACE_TUNING.opponentLaneEase * opponent.personality);
+  });
+}
+
+function pickClearLaneX(worldY, existing, minGap, roadW) {
+  const shuffled = [...TRAFFIC_LANES].sort(() => Math.random() - 0.5);
+  for (const lane of shuffled) {
+    const candidate = lane * roadW;
     const conflict = existing.some(
-      (other) =>
-        Math.abs(other.worldY - worldY) < 180 &&
-        Math.abs(other.laneX - candidate) < minGap
+      (other) => Math.abs(other.worldY - worldY) < 210 && Math.abs(other.laneX - candidate) < minGap
     );
     if (!conflict) return candidate;
   }
-  return 0; // не нашли свободное место за 8 попыток — ставим по центру, лучше чем гарантированный наезд
+  return shuffled[0] * roadW;
 }
 
-function spawnAhead() {
-  while (nextObstacleSpawnY < raceScrollY + 2600) {
+function spawnAhead(roadW) {
+  while (nextObstacleSpawnY < raceScrollY + RACE_TUNING.trafficLookAhead) {
     const y = nextObstacleSpawnY;
-    nextObstacleSpawnY += 2200 + Math.random() * 1800; // редко — это просто препятствия, не вторая гонка
-
-    // Не ставим препятствие рядом с бустом — после ускорения дорога должна
-    // быть чистой, иначе врежешься на скорости прямо после подбора буста.
-    const nearBoost = raceBoosts.some(
-      (b) => Math.abs(b.worldY - y) < BOOST_CLEARANCE
-    );
-    if (nearBoost) continue;
+    nextObstacleSpawnY += RACE_TUNING.trafficSpacingMin + Math.random() * RACE_TUNING.trafficSpacingRange;
+    if (raceBoosts.some((b) => Math.abs(b.worldY - y) < BOOST_CLEARANCE)) continue;
 
     raceObstacles.push({
       worldY: y,
-      laneX: pickClearLaneX(y, raceObstacles, 90),
+      laneX: pickClearLaneX(y, raceObstacles, 90, roadW),
       color: Math.random() < 0.5 ? "white" : "black",
-      speed: 0.22 + Math.random() * 0.18, // едут медленно, но не стоят на месте
+      speed: 0.18 + Math.random() * 0.16,
       removed: false,
     });
   }
-  while (nextBoostSpawnY < raceScrollY + 2600) {
-    const y = nextBoostSpawnY;
-    nextBoostSpawnY += 4200 + Math.random() * 2600; // буст — редкая награда, не на каждом шагу
 
-    const nearObstacle = raceObstacles.some(
-      (o) => Math.abs(o.worldY - y) < BOOST_CLEARANCE
-    );
-    if (nearObstacle) continue;
+  while (nextBoostSpawnY < raceScrollY + RACE_TUNING.trafficLookAhead) {
+    const y = nextBoostSpawnY;
+    nextBoostSpawnY += 4300 + Math.random() * 2600;
+    if (raceObstacles.some((o) => Math.abs(o.worldY - y) < BOOST_CLEARANCE)) continue;
 
     raceBoosts.push({
       worldY: y,
-      laneX: (Math.random() - 0.5) * (LANE.road * 0.55),
+      laneX: pickClearLaneX(y, raceBoosts, 110, roadW),
       collected: false,
     });
   }
-  raceObstacles = raceObstacles.filter(
-    (o) => o.worldY > raceScrollY - 500 && !o.removed
-  );
-  raceBoosts = raceBoosts.filter((b) => b.worldY > raceScrollY - 500);
+
+  raceObstacles = raceObstacles.filter((o) => o.worldY > raceScrollY - 500 && !o.removed);
+  raceBoosts = raceBoosts.filter((b) => b.worldY > raceScrollY - 500 && !b.collected);
 }
 
-// Экранная X-координата центра дороги в произвольном мировом Y (та же
-// формула, что и для полос трассы) — нужна и соперникам, и препятствиям.
+function updateTraffic(dt) {
+  raceObstacles.forEach((obstacle) => {
+    if (!obstacle.removed) obstacle.worldY += obstacle.speed * dt;
+  });
+}
+
 function roadCenterXAt(worldY, curveAt, W) {
   return W / 2 + curveAt(worldY);
+}
+
+function carsOverlap(ax, ay, bx, by, width = 42, height = 35) {
+  return Math.abs(ax - bx) < width && Math.abs(ay - by) < height;
 }
 
 // --- Пиксельный взрыв (при второй, окончательной аварии) ---
@@ -1104,59 +1164,54 @@ function renderExplosion(timestamp) {
   ctx.globalAlpha = 1;
 }
 
-const PLAYER_HIT_FLASH_DURATION = 700; // сколько моргает машина игрока после столкновения, мс
+const PLAYER_HIT_FLASH_DURATION = 700;
 let raceHitFlashUntil = 0;
+let raceBumpCooldownUntil = 0;
 
-// Общая реакция игрока на любое столкновение — что бы мы ни задели,
-// препятствие или соперника, ваша машина мигает и теряет жизнь одинаково.
-function applyPlayerHit(timestamp, playerScreenX, carY) {
+function applyTrafficCrash(timestamp, playerScreenX, carY) {
   raceCollisionCount++;
   raceHitFlashUntil = timestamp + PLAYER_HIT_FLASH_DURATION;
+  raceSpeed *= 0.35;
 
   if (raceCollisionCount === 1) {
     raceHearts = 1;
-    raceSpeed *= 0.3; // резко тормозим при столкновении
     playSound("mblose");
-    // Пит-стоп станет сложнее из-за этого столкновения — учтём, когда
-    // будем делать сам пит-стоп на следующем шаге.
   } else {
     raceHearts = 0;
     raceSpeed = 0;
-    raceScrollY = Math.max(0, raceScrollY - 110); // машину отбрасывает назад
+    raceScrollY = Math.max(0, raceScrollY - 95);
     spawnExplosion(playerScreenX, carY);
     playSound("crashing");
     stopSound("pitstop_bgm");
-    racePhase = "crashed"; // временная заглушка до полноценного экрана GAME OVER
+    racePhase = "crashed";
   }
 }
 
-// Врезались в препятствие (чёрная/белая) — оно пропадает, вы получаете урон.
 function handleObstacleCollision(obstacle, timestamp, playerScreenX, carY) {
   obstacle.removed = true;
-  applyPlayerHit(timestamp, playerScreenX, carY);
+  applyTrafficCrash(timestamp, playerScreenX, carY);
 }
 
-// Врезались в СОПЕРНИКА (цветная машина) — это обычный контакт гонки, не
-// авария: жизнь не теряете, но обе машины немного теряют скорость и
-// расходятся в стороны. Небольшой откат (bumpCooldown), чтобы, пока вы
-// физически соприкасаетесь, это не срабатывало каждый кадр подряд.
-let raceBumpCooldownUntil = 0;
-function handleOpponentBump(opponent, timestamp) {
+function handleOpponentBump(opponent, timestamp, roadW) {
   if (timestamp < raceBumpCooldownUntil) return;
-  raceBumpCooldownUntil = timestamp + 350;
+  raceBumpCooldownUntil = timestamp + RACE_TUNING.opponentBumpCooldown;
 
-  raceSpeed *= 0.6;
-  opponent.speed *= 0.6;
+  raceSpeed *= 0.82;
+  opponent.speed *= 0.82;
 
   const pushDir = opponent.currentLaneX >= raceCarOffsetX ? 1 : -1;
-  opponent.currentLaneX += pushDir * 34;
-  raceCarOffsetX -= pushDir * 16;
+  opponent.bumpShift += pushDir * 34;
+  raceCarOffsetX = clamp(
+    raceCarOffsetX - pushDir * 18,
+    -roadW / 2 + RACE_TUNING.carHalfWidth,
+    roadW / 2 - RACE_TUNING.carHalfWidth
+  );
 }
 
 function collectBoost(timestamp) {
   playSound("buttstart");
-  raceBoostUntil = timestamp + 1100; // короткий рывок, не долгий буст
-  raceSpeed = Math.min(1.15 * 1.5, raceSpeed + 0.3);
+  raceBoostUntil = timestamp + 1200;
+  raceSpeed = Math.min(RACE_TUNING.baseMaxSpeed * RACE_TUNING.boostMultiplier, raceSpeed + 0.22);
 }
 
 // --- HUD: сердечки жизней (переиспользуем drawPixelHeart с экрана загрузки) ---
@@ -1188,36 +1243,16 @@ function renderRace(timestamp) {
   const carY = H * 0.82;
   const driving = racePhase === "driving";
   const crashed = racePhase === "crashed";
+  const roadW = LANE.road * palette.roadWidthMult;
+  const curveAt = (worldY) => curveOffsetAt(worldY, raceTimeOfDay, raceCurveSeed);
 
-  // --- Газ и торможение: держим Binky — едем, отпустили — тормозим ---
-  const roadW = LANE.road * palette.roadWidthMult; // реальная ширина именно этой трассы
-  const baseMaxSpeed = 1.15;
-  const boosted = timestamp < raceBoostUntil;
-  const maxSpeed = boosted ? baseMaxSpeed * 1.5 : baseMaxSpeed;
-  const accel = 0.0055;
-  const decel = 0.0026;
   if (driving) {
-    if (keys.Binky) {
-      raceSpeed = Math.min(maxSpeed, raceSpeed + accel * dt);
-    } else {
-      raceSpeed = Math.max(0, raceSpeed - decel * dt);
-    }
-    raceScrollY += raceSpeed * dt;
+    updateRaceSpeed(dt, timestamp, driving);
+    updatePlayerSteering(dt, roadW);
+    updateOpponents(dt, timestamp, raceScrollY, raceCarOffsetX, roadW);
+    updateTraffic(dt);
+    spawnAhead(roadW);
 
-    updateOpponents(
-      dt,
-      baseMaxSpeed,
-      accel,
-      raceScrollY,
-      raceCarOffsetX,
-      roadW
-    );
-    raceObstacles.forEach((o) => {
-      if (!o.removed) o.worldY += o.speed * dt; // едут медленно, не стоят на месте
-    });
-    spawnAhead();
-
-    // Мотор слышен, только пока жмём газ — тише основной музыки
     if (keys.Binky) {
       sounds.motor.loop = true;
       sounds.motor.volume = 0.16;
@@ -1227,11 +1262,9 @@ function renderRace(timestamp) {
     }
   }
 
-  // --- Ширины полос ---
   const kerbW = LANE.kerb;
   const crowdW = LANE.crowd;
   const grassW = LANE.grass;
-
   const roadLeftRel = -roadW / 2;
   const kerbLeftRel = roadLeftRel - kerbW;
   const crowdLeftRel = kerbLeftRel - crowdW;
@@ -1240,23 +1273,6 @@ function renderRace(timestamp) {
   const crowdRightRel = kerbRightRel + kerbW;
   const grassRightRel = crowdRightRel + crowdW;
 
-  const curveAt = (worldY) =>
-    curveOffsetAt(worldY, raceTimeOfDay, raceCurveSeed);
-
-  // --- Руление: смещение машины ТОЛЬКО от нажатий игрока (не от кривизны) ---
-  const steerSpeed = 0.5;
-  const carHalfWidth = 40;
-  if (driving) {
-    if (keys.left || keys.A) raceCarOffsetX -= steerSpeed * dt;
-    if (keys.right || keys.B) raceCarOffsetX += steerSpeed * dt;
-
-    const roadCenterAtCarNow = curveAt(raceScrollY + carY);
-    const minOffset = roadCenterAtCarNow + roadLeftRel + carHalfWidth;
-    const maxOffset = roadCenterAtCarNow + kerbRightRel - carHalfWidth;
-    raceCarOffsetX = Math.max(minOffset, Math.min(maxOffset, raceCarOffsetX));
-  }
-
-  // --- Фон под всем (виден, если grass.png ещё не загрузилась) ---
   ctx.fillStyle = palette.bg;
   ctx.fillRect(0, 0, W, H);
 
@@ -1265,113 +1281,37 @@ function renderRace(timestamp) {
 
   for (let y = 0; y < H; y += CURVE_SEGMENT_H) {
     const segH = Math.min(CURVE_SEGMENT_H, H - y);
-    const drawH = segH + 1.5; // небольшой нахлёст — убирает тонкие швы между строками на повороте
+    const drawH = segH + 1.5;
     const worldY = raceScrollY + y;
-    const cx = Math.round(W / 2 + curveAt(worldY)); // целые пиксели — без суб-пиксельных щелей
+    const cx = Math.round(W / 2 + curveAt(worldY));
 
-    // Трава — на fallback-цвет ставим palette.bg, чтобы даже без картинки
-    // не было чёрных/серых дыр по бокам.
-    drawLayerSegment(
-      grassImg,
-      cx + grassLeftRel,
-      grassW,
-      y,
-      drawH,
-      raceScrollY * 0.4,
-      palette.bg
-    );
-    drawLayerSegment(
-      grassImg,
-      cx + grassRightRel,
-      grassW,
-      y,
-      drawH,
-      raceScrollY * 0.4,
-      palette.bg
-    );
-
-    // Трибуна — левую зеркалим, чтобы фанаты смотрели на дорогу с обеих сторон.
-    drawLayerSegment(
-      crowdImgTrimmed || crowdImg,
-      cx + crowdLeftRel,
-      crowdW,
-      y,
-      drawH,
-      raceScrollY * 0.7,
-      "#3a3a44",
-      true
-    );
-    drawLayerSegment(
-      crowdImgTrimmed || crowdImg,
-      cx + crowdRightRel,
-      crowdW,
-      y,
-      drawH,
-      raceScrollY * 0.7,
-      "#3a3a44"
-    );
-
-    // Бордюр
-    drawLayerSegment(
-      kerbImgTrimmed || kerbImg,
-      cx + kerbLeftRel,
-      kerbW,
-      y,
-      drawH,
-      raceScrollY,
-      "#e63946"
-    );
-    drawLayerSegment(
-      kerbImgTrimmed || kerbImg,
-      cx + kerbRightRel,
-      kerbW,
-      y,
-      drawH,
-      raceScrollY,
-      "#e63946"
-    );
-
-    // Асфальт
-    drawLayerSegment(
-      trackImg,
-      cx + roadLeftRel,
-      roadW,
-      y,
-      drawH,
-      raceScrollY,
-      "#4a4a52"
-    );
+    drawLayerSegment(grassImg, cx + grassLeftRel, grassW, y, drawH, raceScrollY * 0.4, palette.bg);
+    drawLayerSegment(grassImg, cx + grassRightRel, grassW, y, drawH, raceScrollY * 0.4, palette.bg);
+    drawLayerSegment(crowdImgTrimmed || crowdImg, cx + crowdLeftRel, crowdW, y, drawH, raceScrollY * 0.7, "#3a3a44", true);
+    drawLayerSegment(crowdImgTrimmed || crowdImg, cx + crowdRightRel, crowdW, y, drawH, raceScrollY * 0.7, "#3a3a44");
+    drawLayerSegment(kerbImgTrimmed || kerbImg, cx + kerbLeftRel, kerbW, y, drawH, raceScrollY, "#e63946");
+    drawLayerSegment(kerbImgTrimmed || kerbImg, cx + kerbRightRel, kerbW, y, drawH, raceScrollY, "#e63946");
+    drawLayerSegment(trackImg, cx + roadLeftRel, roadW, y, drawH, raceScrollY, "#4a4a52");
   }
 
-  // Финишная/стартовая полоса — привязана к точке трассы, не тайлится
   drawStartStrip(roadW, W / 2 + curveAt(raceScrollY));
 
-  // --- Буст-винилы (собираем) ---
-  const playerScreenX = W / 2 + raceCarOffsetX;
-  raceBoosts.forEach((b) => {
-    const screenY = carY - (b.worldY - raceScrollY);
-    if (screenY < -60 || screenY > H + 60) return;
-    const screenX = roadCenterXAt(raceScrollY + screenY, curveAt, W) + b.laneX;
+  const playerScreenX = roadCenterXAt(raceScrollY + carY, curveAt, W) + raceCarOffsetX;
 
-    if (!b.collected) {
-      const dx = screenX - playerScreenX;
-      const dy = screenY - carY;
-      if (driving && Math.abs(dx) < 46 && Math.abs(dy) < 40) {
-        b.collected = true;
-        collectBoost(timestamp);
-      }
+  raceBoosts.forEach((boost) => {
+    const screenY = carY - (boost.worldY - raceScrollY);
+    if (screenY < -60 || screenY > H + 60) return;
+    const screenX = roadCenterXAt(raceScrollY + screenY, curveAt, W) + boost.laneX;
+
+    if (!boost.collected && driving && carsOverlap(screenX, screenY, playerScreenX, carY, 46, 40)) {
+      boost.collected = true;
+      collectBoost(timestamp);
     }
-    if (b.collected) return;
+    if (boost.collected) return;
 
     if (spriteReady(vinylBoostImg)) {
-      const size = 70; // размер как у машины — раньше был еле виден
-      ctx.drawImage(
-        vinylBoostImg,
-        screenX - size / 2,
-        screenY - size / 2,
-        size,
-        size
-      );
+      const size = 70;
+      ctx.drawImage(vinylBoostImg, screenX - size / 2, screenY - size / 2, size, size);
     } else {
       ctx.fillStyle = "#ffffff";
       ctx.beginPath();
@@ -1380,42 +1320,31 @@ function renderRace(timestamp) {
     }
   });
 
-  // --- Соперники (те же болиды, другие цвета, едем примерно вровень) ---
-  raceOpponents.forEach((o) => {
-    const screenY = carY - (o.worldY - raceScrollY);
+  raceOpponents.forEach((opponent) => {
+    const screenY = carY - (opponent.worldY - raceScrollY);
     if (screenY < -80 || screenY > H + 80) return;
-    const screenX =
-      roadCenterXAt(raceScrollY + screenY, curveAt, W) + o.currentLaneX;
+    const screenX = roadCenterXAt(raceScrollY + screenY, curveAt, W) + opponent.currentLaneX;
 
-    if (driving) {
-      const dx = screenX - playerScreenX;
-      const dy = screenY - carY;
-      if (Math.abs(dx) < 44 && Math.abs(dy) < 34) {
-        handleOpponentBump(o, timestamp);
-      }
+    if (driving && carsOverlap(screenX, screenY, playerScreenX, carY, 44, 34)) {
+      handleOpponentBump(opponent, timestamp, roadW);
     }
 
-    draw16BitBolide(screenX, screenY, bolides[o.bolideIndex], 1.15);
+    draw16BitBolide(screenX, screenY, bolides[opponent.bolideIndex], 1.15);
   });
 
-  // --- Препятствия (чёрные/белые машины — гражданский трафик, столкновение опасно) ---
-  const invincible = timestamp < raceHitFlashUntil; // короткая неуязвимость сразу после удара
-  raceObstacles.forEach((o) => {
-    if (o.removed) return;
-    const screenY = carY - (o.worldY - raceScrollY);
+  const invincible = timestamp < raceHitFlashUntil;
+  raceObstacles.forEach((obstacle) => {
+    if (obstacle.removed) return;
+    const screenY = carY - (obstacle.worldY - raceScrollY);
     if (screenY < -80 || screenY > H + 80) return;
-    const screenX = roadCenterXAt(raceScrollY + screenY, curveAt, W) + o.laneX;
+    const screenX = roadCenterXAt(raceScrollY + screenY, curveAt, W) + obstacle.laneX;
 
-    if (driving && !invincible) {
-      const dx = screenX - playerScreenX;
-      const dy = screenY - carY;
-      if (Math.abs(dx) < 42 && Math.abs(dy) < 34) {
-        handleObstacleCollision(o, timestamp, playerScreenX, carY);
-        return; // убрано этим же кадром — не рисуем
-      }
+    if (driving && !invincible && carsOverlap(screenX, screenY, playerScreenX, carY, 42, 34)) {
+      handleObstacleCollision(obstacle, timestamp, playerScreenX, carY);
+      return;
     }
 
-    draw16BitBolide(screenX, screenY, OBSTACLE_PALETTES[o.color], 1.15);
+    draw16BitBolide(screenX, screenY, OBSTACLE_PALETTES[obstacle.color], 1.15);
   });
 
   ctx.filter = "none";
@@ -1425,7 +1354,6 @@ function renderRace(timestamp) {
   }
   ctx.restore();
 
-  // --- Машина игрока: фиксированное место по экрану + офсет от руления ---
   const bolide = bolides[selectedBolideIndex];
   const flashing = timestamp < raceHitFlashUntil;
   if (!flashing || Math.floor((raceHitFlashUntil - timestamp) / 80) % 2 === 0) {
@@ -1433,11 +1361,8 @@ function renderRace(timestamp) {
   }
   renderExplosion(timestamp);
 
-  if (!driving && !crashed) {
-    renderStartLights(timestamp);
-  }
+  if (!driving && !crashed) renderStartLights(timestamp);
 
-  // --- HUD ---
   ctx.font = "14px 'Press Start 2P', monospace";
   ctx.fillStyle = "#ffffff";
   ctx.textAlign = "left";
@@ -1446,7 +1371,6 @@ function renderRace(timestamp) {
   drawRaceHearts(bolide);
 
   if (crashed) {
-    // Временная заглушка — полноценный экран GAME OVER сделаем вместе с пит-стопом
     ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
     ctx.fillRect(0, 0, W, H);
     ctx.font = "22px 'Press Start 2P', monospace";
